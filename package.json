@@ -1,6 +1,6 @@
 {
   "name": "@pkc278/dsh-balance",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "DSH client plugin: DeepSeek balance card in the conversation composer dock",
   "type": "module",
   "main": "lib/index.js",
@@ -51,9 +51,7 @@
     "check": "node check-client.mjs && node check-host.mjs"
   },
   "engines": {
-    "node": ">=20"
-  },
-  "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.0.4"
+    "node": ">=20",
+    "dsh": "^0.2.3-alpha.2"
   }
 }

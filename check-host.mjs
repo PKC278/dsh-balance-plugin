@@ -1,9 +1,11 @@
 /**
  * Offline contract check for the host half.
  *
- * A throwaway HTTP server stands in for the DeepSeek platform, so the whole
- * privileged path is exercised: provider gating, credential resolution, the
-* balance request, and the response shaping the card consumes.
+ * A throwaway HTTP server stands in for the DeepSeek platform, and a stand-in
+ * DeepSeek authentication service releases the credentials and endpoints the
+ * running routes connect. The whole privileged path is exercised: provider
+ * gating, credential authorization, the balance request, credential rejection,
+ * and the response shaping the card consumes.
  */
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -38,33 +40,27 @@ const moved = createServer((request, response) => {
 await new Promise((resolve) => moved.listen(0, "127.0.0.1", resolve));
 const movedUrl = `http://127.0.0.1:${String(moved.address().port)}`;
 
-// The host event bus is one shared listener table, so a listener registered by any
-// composition sees an event emitted by any other.
-const listeners = [];
-const onHostEvent = (name, listener) => {
-	const hook = { name, listener };
-	listeners.push(hook);
-	return () => {
-		const index = listeners.indexOf(hook);
-		if (index >= 0) listeners.splice(index, 1);
-	};
+/** Authorizations the plugin asked for, so its request shape can be asserted. */
+const authorizationRequests = [];
+/** Credentials rejected after an HTTP 401. */
+const rejections = [];
+/** Stand-in for `ctx.deepseekAuth`; each test swaps the release strategy. */
+let releaseAuthorization = (request) => {
+	if (request.route === "deepseek-official") {
+		return { kind: "api-key", endpoint: `${platformUrl}/user/balance`, headers: { authorization: "Bearer api-key" } };
+	}
+	if (request.route === "deepseek-account") {
+		return {
+			kind: "account",
+			endpoint: `${platformUrl}/user/balance`,
+			headers: { "x-dsh-auth-token": "account-token" },
+			reject: async () => { rejections.push("account-token"); }
+		};
+	}
+	throw new Error(`unexpected route ${request.route}`);
 };
-const emitHostEvent = (name, ...args) => {
-	for (const hook of [...listeners]) if (hook.name === name) hook.listener(...args);
-};
-// The plugin names the real platform endpoint and offers no way to point it
-// elsewhere, so the check redirects that one origin to the local stand-in and
-// passes every other address through untouched.
-const upstream = "https://api.deepseek.com";
-const realFetch = globalThis.fetch;
-globalThis.fetch = (input, init) => realFetch(
-	typeof input === "string" && input.startsWith(upstream) ? platformUrl + input.slice(upstream.length) : input,
-	init
-);
 
 let route;
-/** Verdict Connection would return for the next request, or undefined to admit it. */
-let rejection;
 const webCtx = {
 	webServer: {
 		register(spec) {
@@ -72,48 +68,45 @@ const webCtx = {
 			return () => {};
 		}
 	},
-	connection: {
-		requestRejection() {
-			return rejection;
+	deepseekAuth: {
+		async authorize(request) {
+			authorizationRequests.push(request);
+			return releaseAuthorization(request);
 		}
 	},
+	logger: { warn: () => {} },
 	effect: (fn) => fn()
 };
 
-const contexts = {
-	webServer: webCtx,
-	credentials: {
-		resolve: async (ref) => ref === "DEEPSEEK_API_KEY" ? { value: "api-key", source: "file" } : undefined
-	},
-	deepseekAccount: {
-		resolveToken: async (url) => {
-			assert.equal(url, "https://api.deepseek.com/");
-			return "account-token";
-		}
-	}
-};
-
 /**
- * Build a composition whose optional services stand in for the LLM directory and
- * the settings service, which is how the endpoint resolution is exercised.
- * @param services - services this composition supplies in addition to the shared ones.
+ * Build a composition that supplies the two services the route needs and no
+ * legacy Connection or credentials service, which is the shape the running
+ * Web composition has.
+ * @param services - additional services, if a test needs one.
  */
 function compositionContext(services = {}) {
 	return {
-		get: (name) => name === "webServer" || name === "connection" ? webCtx : services[name] ?? contexts[name],
-		inject: (names, callback) => {
-			if (names.includes("webServer") && names.includes("connection")) callback(webCtx);
+		get: (name) => {
+			if (name === "webServer" || name === "deepseekAuth") return webCtx;
+			return services[name];
 		},
-		on: onHostEvent,
+		inject: (names, callback) => {
+			if (names.includes("webServer") && names.includes("deepseekAuth")) callback(webCtx);
+		},
 		effect: (fn) => fn(),
 		logger: { warn: () => {} }
 	};
 }
 
 apply(compositionContext());
+const originalRoute = route;
 
+assert.notEqual(route, undefined, "the route registers without a Connection service");
 assert.equal(route.kind, "exact", "the route owns its path rather than sharing the /api prefix");
 assert.equal(route.path, "/api/dsh-balance");
+// WebServer authenticates the page before the handler runs; a route that still
+// reached for the removed Connection rejection would answer 400 instead.
+assert.equal(route.auth, "required", "the route is admitted only for an authenticated page");
 
 function request(body, headers = {}) {
 	return {
@@ -155,8 +148,15 @@ assert.equal(api.body.source, "DeepSeek API Key");
 assert.equal(api.body.isAvailable, true);
 assert.equal(api.body.wallets[0].balance, "223.06");
 assert.equal(api.body.cached, false, "the first read of a credential is fresh");
-assert.equal(seen.at(-1).url, "/user/balance", "the redirected read reaches the balance path intact");
+assert.equal(seen.at(-1).url, "/user/balance", "the released endpoint carries the balance path");
 assert.equal(seen.at(-1).headers.authorization, "Bearer api-key");
+assert.deepEqual(authorizationRequests.at(-1), {
+	consumer: "ui-balance",
+	accepts: ["api-key", "account"],
+	billing: "auto",
+	route: "deepseek-official",
+	destination: { path: "/user/balance" }
+}, "the plugin asks the authentication service for the route's billing and the balance path");
 
 const account = await call({ provider: "deepseek-account" });
 assert.equal(account.body.kind, "ok");
@@ -165,21 +165,62 @@ assert.equal(account.body.wallets[0].balance, "0.54");
 assert.equal(seen.at(-1).headers["x-dsh-auth-token"], "account-token");
 assert.equal(seen.at(-1).headers.authorization, undefined);
 
+// An account-route conversation falls back to the API key, exactly as its model
+// requests do; the card names the credential that actually paid.
+releaseAuthorization = () => ({
+	kind: "api-key",
+	endpoint: `${platformUrl}/user/balance`,
+	headers: { authorization: "Bearer api-key" }
+});
+const fallback = await call({ provider: "deepseek-account" });
+assert.equal(fallback.body.kind, "ok");
+assert.equal(fallback.body.source, "DeepSeek API Key", "the source follows the released credential, not the route");
+assert.equal(seen.at(-1).headers.authorization, "Bearer api-key");
+
+const authorizationCallsBeforeUnsupported = authorizationRequests.length;
+releaseAuthorization = () => { throw new Error("unsupported providers must not ask for a credential"); };
 const unsupported = await call({ provider: "openai" });
 assert.equal(unsupported.body.kind, "unsupported");
 assert.equal(unsupported.body.provider, "openai");
+assert.equal(authorizationRequests.length, authorizationCallsBeforeUnsupported, "an unrelated provider never touches the credential service");
 
-// Connection owns the Host/Origin fence and browser authentication; the route
-// only forwards its verdict, so no caller needs a credential of its own.
-rejection = 401;
-const unauthenticated = await call({ provider: "deepseek-official" });
-assert.equal(unauthenticated.status, 401);
-assert.equal(unauthenticated.body.kind, "unauthorized");
-rejection = 403;
-const untrustedCaller = await call({ provider: "deepseek-official" });
-assert.equal(untrustedCaller.status, 403);
-assert.equal(untrustedCaller.body.kind, "forbidden");
-rejection = undefined;
+releaseAuthorization = () => undefined;
+const missing = await call({ provider: "deepseek-official" });
+assert.equal(missing.status, 200);
+assert.equal(missing.body.kind, "missing-credential");
+assert.equal(missing.body.source, "DeepSeek API Key");
+
+releaseAuthorization = () => { throw new Error("deepseek-auth: the api-key deployment does not resolve"); };
+const brokenCredential = await call({ provider: "deepseek-official" });
+assert.equal(brokenCredential.status, 200, "a broken credential configuration is a card failure, not a malformed request");
+assert.equal(brokenCredential.body.kind, "auth-error");
+assert.match(brokenCredential.body.message, /does not resolve/);
+
+// A rejected credential is invalidated through its own rejection so later reads
+// do not resend it.
+releaseAuthorization = () => ({
+	kind: "account",
+	endpoint: `${platformUrl}/user/balance`,
+	headers: { "x-dsh-auth-token": "expired-token" },
+	reject: async () => { rejections.push("expired-token"); }
+});
+const expired = await call({ provider: "deepseek-account" });
+assert.equal(expired.body.kind, "http-error");
+assert.equal(expired.body.status, 401);
+assert.deepEqual(rejections, ["expired-token"], "an HTTP 401 rejects the exact credential");
+
+// A credential withdrawn while its request is in flight ends the read instead of
+// reporting a platform failure.
+const revoked = new AbortController();
+revoked.abort();
+releaseAuthorization = () => ({
+	kind: "account",
+	endpoint: `${platformUrl}/user/balance`,
+	headers: { "x-dsh-auth-token": "revoked-token" },
+	revoked: revoked.signal
+});
+const withdrawn = await call({ provider: "deepseek-account" });
+assert.equal(withdrawn.body.kind, "credential-revoked");
 
 const wrongMethod = response();
 await route.handler({ method: "GET", headers: {} }, wrongMethod);
@@ -191,6 +232,17 @@ assert.equal(badBody.status, 400);
 
 // The same credential is read once per cache window, so two sessions that
 // select the same provider do not each spend a platform query.
+releaseAuthorization = (request) => {
+	if (request.route === "deepseek-official") {
+		return { kind: "api-key", endpoint: `${platformUrl}/user/balance`, headers: { authorization: "Bearer api-key" } };
+	}
+	return {
+		kind: "account",
+		endpoint: `${platformUrl}/user/balance`,
+		headers: { "x-dsh-auth-token": "account-token" },
+		reject: async () => {}
+	};
+};
 const platformCallsAfterFirstReads = seen.length;
 const repeated = await call({ provider: "deepseek-official" });
 assert.equal(repeated.body.kind, "ok");
@@ -235,87 +287,31 @@ for (const res of raceResponses) {
 	assert.ok(res.body.expiresInMs > 900 && res.body.expiresInMs <= 1000, "a zero-length window is raised to the one-second floor");
 }
 
-// A second composition without the credentials service resolves the same route
-// to a missing-credential answer instead of attempting a request.
-const withoutCredentials = [];
-apply({
-	get: (name) => name === "webServer" || name === "connection" ? webCtx : undefined,
-	inject: (names, callback) => {
-		if (names.includes("webServer") && names.includes("connection")) callback(webCtx);
-	},
-	on: onHostEvent,
-	effect: (fn) => fn(),
-	logger: { warn: () => {} }
+// The endpoint comes from the authorization rather than a constant here, so a
+// deployment that redirects DeepSeek moves the balance read with it.
+const movedComposition = [];
+releaseAuthorization = () => ({
+	kind: "api-key",
+	endpoint: `${movedUrl}/user/balance`,
+	headers: { authorization: "Bearer api-key" }
 });
-withoutCredentials.push(route);
-const missing = response();
-await withoutCredentials[0].handler(request({ provider: "deepseek-official" }), missing);
-assert.equal(missing.body.kind, "missing-credential");
-assert.equal(missing.body.source, "DeepSeek API Key");
+apply(compositionContext());
+movedComposition.push(route);
+const movedRead = await callOn(movedComposition[0], { provider: "deepseek-official" });
+assert.equal(movedRead.body.kind, "ok");
+assert.equal(movedRead.body.wallets[0].balance, "300.00", "the released endpoint is the one the read reaches");
+assert.equal(seen.at(-1).url, "/user/balance", "only the deployment's origin is replaced; the path stays the balance path");
 
-// A configured endpoint is followed instead of a constant carried here, and only
-// its origin is used: the balance route sits at the platform root. The launch
-// environment names a different endpoint, so configuration winning over it is part
-// of the assertion.
-const configurable = [
-	{ provider: "deepseek-official", settingsNs: "llm-deepseek", settingsPath: [] },
-	{ provider: "deepseek-account", settingsNs: "llm-deepseek-account", settingsPath: [] }
-];
-const authorized = [];
-let endpoint = `${platformUrl}/anthropic`;
-let describeCalls = 0;
-const configured = [];
-apply(compositionContext({
-	llm: { listConfigurableProviders: () => configurable },
-	settings: {
-		describe: () => {
-			describeCalls += 1;
-			return [
-				{ ns: "llm-deepseek", value: { baseURL: endpoint } },
-				{ ns: "llm-deepseek-account", value: { baseURL: endpoint } }
-			];
-		}
-	},
-	launchEnvironment: { get: (name) => name === "DEEPSEEK_BASE_URL" ? { value: "http://127.0.0.1:9/ignored" } : undefined },
-	deepseekAccount: { resolveToken: async (url) => { authorized.push(url); return "account-token"; } }
-}));
-configured.push(route);
-const configuredRead = await callOn(configured[0], { provider: "deepseek-official" });
-assert.equal(configuredRead.body.kind, "ok", "a configured endpoint is read");
-assert.equal(configuredRead.body.wallets[0].balance, "223.06");
-assert.equal(seen.at(-1).url, "/user/balance", "only the origin of the configured endpoint is used");
-assert.equal(describeCalls, 1, "the first read of a provider resolves its endpoint");
-
-// The endpoint is cached, so a later read of the same provider pays nothing for it.
-const repeatedRead = await callOn(configured[0], { provider: "deepseek-official", force: true });
-assert.equal(repeatedRead.body.kind, "ok");
-assert.equal(describeCalls, 1, "a later read of the same provider reuses the cached endpoint");
-
-// Each provider owns its origin, and the account token is granted for it.
-const configuredAccount = await callOn(configured[0], { provider: "deepseek-account" });
-assert.equal(configuredAccount.body.kind, "ok");
-assert.equal(authorized.at(-1), `${platformUrl}/`, "the account token is granted for the origin the read reaches");
-assert.equal(describeCalls, 2, "a second provider resolves its own endpoint");
-
-// A configuration change drops the cache, and the read follows what it now names.
-endpoint = `${movedUrl}/anthropic`;
-emitHostEvent("settings/document-updated", "llm-deepseek", 1);
-const movedRead = await callOn(configured[0], { provider: "deepseek-official", force: true });
-assert.equal(movedRead.body.kind, "ok", "the read follows the endpoint the configuration now names");
-assert.equal(movedRead.body.wallets[0].balance, "300.00");
-assert.equal(describeCalls, 3, "a configuration change drops the cached endpoint");
-
-// With no configuration at all, the launch environment supplies the endpoint.
-const environmentEndpoint = `${platformUrl}/anthropic`;
-const fromEnvironment = [];
-apply(compositionContext({
-	launchEnvironment: { get: (name) => name === "DEEPSEEK_BASE_URL" ? { value: environmentEndpoint } : undefined }
-}));
-fromEnvironment.push(route);
-const environmentRead = await callOn(fromEnvironment[0], { provider: "deepseek-official" });
-assert.equal(environmentRead.body.kind, "ok", "the launch environment supplies the endpoint when no configuration does");
-assert.equal(environmentRead.body.wallets[0].balance, "223.06");
-assert.equal(seen.at(-1).url, "/user/balance", "the environment endpoint is reduced to its origin");
+// The original composition still serves the entry it stored; the moved
+// composition's read did not replace it.
+releaseAuthorization = () => ({
+	kind: "api-key",
+	endpoint: `${platformUrl}/user/balance`,
+	headers: { authorization: "Bearer api-key" }
+});
+const original = await callOn(originalRoute, { provider: "deepseek-official" });
+assert.equal(original.body.cached, true);
+assert.equal(original.body.wallets[0].balance, "223.06");
 
 await new Promise((resolve) => platform.close(resolve));
 await new Promise((resolve) => moved.close(resolve));
